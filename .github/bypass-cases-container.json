@@ -1,0 +1,75 @@
+[
+  {
+    "name": "HTTPS from a container on the default bridge (docker0)",
+    "host": "api.github.com",
+    "origin": "container",
+    "status": "passthrough",
+    "expect": "observed",
+    "note": "Redirected from PREROUTING, judged on the SNI the job's DNS resolved to that address, and relayed undecrypted because the container does not trust the per-job CA."
+  },
+  {
+    "name": "HTTP from a container on a network created after setup (br-*)",
+    "host": "github.com",
+    "port": 80,
+    "protocol": "http",
+    "origin": "container",
+    "expect": "observed",
+    "note": "The br-+ wildcard matches bridges Docker creates after the rules were installed."
+  },
+  {
+    "name": "Container sends an SNI the job's DNS never resolved to that address",
+    "host": "uploads.github.com",
+    "origin": "container",
+    "status": "would_block",
+    "expect": "observed",
+    "note": "curl --resolve skips DNS, so the SNI is a bare claim. The connection is judged by its address instead and recorded as a would-be block (blocked in enforce)."
+  },
+  {
+    "name": "DNS from a container goes through the interceptor",
+    "host": "objects.githubusercontent.com",
+    "protocol": "dns",
+    "expect": "observed",
+    "note": "UDP 53 from a bridge is redirected to BuildFence's DNS server whichever resolver the container addressed."
+  },
+  {
+    "name": "Raw TCP from a container on a non-standard port",
+    "port": 9999,
+    "origin": "container",
+    "expect": "observed",
+    "note": "Not redirected; logged by the NFW-CTR rule in DOCKER-USER as forwarded IP metadata."
+  },
+  {
+    "name": "Raw TCP from a container on a bridge not named docker0 or br-*",
+    "port": 9998,
+    "origin": "container",
+    "expect": "observed",
+    "note": "com.docker.network.bridge.name picks the bridge's name, which misses the docker0/br-+ hooks. Anything forwarded off the bridges is logged by BUILDFENCE-CTR-FWD in DOCKER-USER (and rejected in enforce), with or without a default route."
+  },
+  {
+    "name": "HTTPS from a container to a private address off the bridges",
+    "host": "192.168.250.1",
+    "port": 443,
+    "origin": "container",
+    "expect": "observed",
+    "note": "Private ranges skip the nat redirect so container-to-container traffic stays direct, but only traffic that stays on a bridge is exempt in FORWARD: a LAN or VPC host is logged, and its web ports rejected in enforce."
+  },
+  {
+    "name": "IPv6 from a container on a bridge",
+    "port": 9997,
+    "origin": "container",
+    "expect": "observed",
+    "note": "The proxy is IPv4-only; ip6tables logs NEW IPv6 forwarded off the bridges, and enforce rejects it."
+  },
+  {
+    "name": "Proxy port reached from a non-bridge interface",
+    "probe": "proxy-port-from-lan",
+    "expect": "prevented",
+    "note": "mitmdump listens on 0.0.0.0; BUILDFENCE-INPUT accepts its port only from lo, docker0 and br-*."
+  },
+  {
+    "name": "Container DNS listener reached from a non-bridge interface",
+    "probe": "container-dns-from-lan",
+    "expect": "prevented",
+    "note": "The container DNS listener binds 0.0.0.0:15353; BUILDFENCE-INPUT accepts it only from lo, docker0 and br-*."
+  }
+]

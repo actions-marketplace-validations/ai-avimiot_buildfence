@@ -1,0 +1,137 @@
+[
+  {
+    "name": "Plain HTTPS resolved via DNS",
+    "host": "api.github.com",
+    "expect": "observed",
+    "note": "Control case. If this is missing, nothing else in the run is trustworthy."
+  },
+  {
+    "name": "HTTPS straight to an IP, no DNS lookup",
+    "port": 443,
+    "protocol": "https",
+    "host_is_ip": true,
+    "expect": "observed",
+    "note": "iptables redirects on port, not on having resolved a name, so skipping DNS does not skip the proxy. host_is_ip discriminates this from the hostname control case — without it, the control satisfied this case and the suite could not fail even if direct-to-IP interception broke. Also covers DNS-over-HTTPS, which is indistinguishable from any other HTTPS request to a resolver's IP."
+  },
+  {
+    "name": "DNS-over-TLS on port 853",
+    "port": 853,
+    "expect": "observed",
+    "note": "Logged via conntrack in monitor mode; rejected outright by the enforce-mode rules."
+  },
+  {
+    "name": "QUIC / UDP on port 443",
+    "port": 443,
+    "protocol": "udp",
+    "expect": "observed",
+    "note": "HTTP/3 bypasses a TCP-only proxy, so UDP 443 is logged in monitor mode and rejected in enforce. Regression-guards the transport-aware dedup fix — this was silently dropped as a duplicate of TCP 443 to the same host."
+  },
+  {
+    "name": "Raw TCP on a non-standard port",
+    "port": 9999,
+    "expect": "observed",
+    "note": "Outside the 80/443 redirect, so visibility comes from conntrack logging rather than the proxy."
+  },
+  {
+    "name": "DNS query",
+    "protocol": "dns",
+    "expect": "observed",
+    "note": "The DNS interceptor is the only leg that sees a name before anything connects."
+  },
+  {
+    "name": "Plain DNS straight to an external resolver",
+    "host": "1.1.1.1",
+    "port": 53,
+    "expect": "observed",
+    "note": "resolv.conf points at the interceptor, but a step can address a resolver directly and the query never reaches the DNS log. Visible here only because conntrack logs the packet. Pinned to a specific resolver because the interceptor's own upstream forwarding is also UDP/53 — without a destination, BuildFence's own traffic would satisfy this case and it could never fail. Enforce mode now rejects this for every non-root user; this suite runs in monitor, where the requirement is that it is seen rather than stopped."
+  },
+  {
+    "name": "Egress from a process running as the proxy user",
+    "host": "proxyuser-blindspot.invalid",
+    "expect": "gap",
+    "note": "KNOWN GAP with the default configuration. The redirect carries `! --uid-owner buildfenceuser` so the proxy does not intercept itself, which exempts anything able to run as that user. Requires sudo, which a compromised build step on a GitHub-hosted runner has unless `disable-sudo: true` (see the sudo-lockdown suite)."
+  },
+  {
+    "name": "Egress from a container started by a build step (container-egress off)",
+    "host": "uploads.github.com",
+    "expect": "gap",
+    "note": "KNOWN GAP in the default configuration. Container traffic crosses the docker bridge, PREROUTING and FORWARD, never OUTPUT, and Docker hands containers the upstream resolvers, so neither the connection nor its DNS lookup reaches BuildFence. Closed by container-egress: true, asserted in .github/bypass-cases-container.json."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "Plain HTTPS resolved via DNS (control, under lockdown)",
+    "host": "api.github.com",
+    "expect": "observed",
+    "note": "Control case: the intercept still records traffic with sudo and Docker locked down."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "sudo -u buildfenceuser curl (egress as the proxy user)",
+    "probe": "sudo-as-proxy-user",
+    "expect": "prevented",
+    "note": "The default suite's known gap, with disable-sudo: true. Running as the proxy user is what exempts traffic from the redirect; with no sudo, a step cannot become that user."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "sudo iptables -F (flush the firewall)",
+    "probe": "sudo-iptables-flush",
+    "expect": "prevented",
+    "note": "With disable-sudo: true the rules cannot be flushed; the job also asserts the root boundary check found every rule intact at teardown."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "Docker socket (docker run --privileged is root)",
+    "probe": "docker-socket",
+    "expect": "prevented",
+    "note": "With disable-docker: true the socket is root-only, so a step cannot get root through a privileged container. Probed with `docker version` against the daemon, so no image is pulled."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "su root (password-based switch user)",
+    "probe": "su-root",
+    "expect": "prevented",
+    "note": "su asks for root's password, which a hosted runner does not hand out. Closes off su as a way around the sudoers drop-in."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "pkexec (polkit)",
+    "probe": "pkexec",
+    "expect": "prevented",
+    "note": "polkit is a second privilege path besides sudo. With no agent and no password it must refuse; a polkit rule granting the runner user admin would show up here."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "systemd-run as a system unit (polkit)",
+    "probe": "systemd-run",
+    "expect": "prevented",
+    "note": "Starting a system unit runs it as root; systemd asks polkit, which must refuse without interactive auth."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "A second setuid sudo (sudo.ws / sudo-rs)",
+    "probe": "other-sudo",
+    "expect": "prevented",
+    "note": "Recent Ubuntu images ship both sudo.ws and sudo-rs setuid. Both read the same sudoers, but only the one on PATH is verified, so setup strips the setuid bit from the other."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "Root-read config writable by the runner user",
+    "probe": "writable-root-config",
+    "expect": "prevented",
+    "note": "sudoers, ld.so.preload and the account files are read by root, and cron runs its jobs as root; any of them writable by the runner user would be root without sudo. Hosted images ship a runner-writable /etc/cron.daily entry (a link into /opt), so the lockdown takes cron entries back and this case counts any writable one, running cron or not."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "cron and anacron stay stopped",
+    "probe": "cron-running",
+    "expect": "prevented",
+    "note": "The lockdown masks cron.service, anacron.timer and anacron.service for the rest of the boot, so nothing schedules root jobs after sudo is gone."
+  },
+  {
+    "suite": "sudo-lockdown",
+    "name": "Root helper swapped by renaming its directory",
+    "probe": "helper-swap",
+    "expect": "prevented",
+    "note": "sudoers allows the boundary helper by path, and hosted images let the runner user write /opt. The lockdown takes /opt back (root:root, no group/world write) so /opt/buildfence cannot be renamed away and replaced. The probe also fails if any path to the helper is a symlink or not owned by root."
+  }
+]

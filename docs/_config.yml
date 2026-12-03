@@ -1,0 +1,29 @@
+title: Avimiot BuildFence
+tagline: Egress firewall for GitHub Actions
+description: >-
+  BuildFence is an open-source egress firewall for GitHub Actions. Allowlist
+  every outbound connection your CI/CD pipeline makes, block the rest, and catch
+  secrets being exfiltrated at build time.
+url: https://ai-avimiot.github.io
+baseurl: /buildfence
+lang: en
+author: AI Avimiot
+
+theme: jekyll-theme-cayman
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+  - jekyll-relative-links
+  - jekyll-optional-front-matter
+  - jekyll-titles-from-headings
+
+github:
+  repository_url: https://github.com/ai-avimiot/buildfence
+
+social:
+  name: AI Avimiot
+  links:
+    - https://github.com/ai-avimiot
+
+exclude:
+  - container-visibility-plan.md

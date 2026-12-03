@@ -1,0 +1,125 @@
+name: "BuildFence Demo: Container Mode"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'demo-nodejs/**'
+      - 'container/**'
+      - 'proxy/**'
+      - '.github/workflows/demo-buildfence-container.yml'
+  pull_request:
+    paths:
+      - 'demo-nodejs/**'
+      - 'container/**'
+      - 'proxy/**'
+      - 'scripts/**'
+      - 'policy/**'
+      - 'tests/fixtures/**'
+      - '.github/workflows/demo-buildfence-container.yml'
+  workflow_dispatch:
+
+# A commit and its release tag are pushed together; without this the demo runs
+# twice for the same SHA. Cancel superseded runs on the same ref.
+concurrency:
+  group: demo-container-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILDFENCE_IMAGE: ghcr.io/${{ github.repository_owner }}/buildfence:latest
+  BUILDFENCE_PROXY_IMAGE: ghcr.io/${{ github.repository_owner }}/buildfence-proxy:latest
+  BUILDFENCE_RUNNER_IMAGE: ghcr.io/${{ github.repository_owner }}/buildfence-runner:latest
+
+jobs:
+  container-mode:
+    name: "Container mode (act + transparent proxy)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      # ============================================================================
+      # STANDARD CI SETUP (same as any normal workflow)
+      # ============================================================================
+      
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Standard step: Check out your code
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        # Standard step: Authenticate to pull BuildFence container images
+
+      # ============================================================================
+      # BUILDFENCE CONTAINER MODE (runs your entire workflow in a monitored network)
+      # ============================================================================
+      
+      # Test this commit's images: :latest is rebuilt by a concurrent workflow.
+      - name: Build images from this checkout
+        run: |
+          docker build -q -f proxy/Dockerfile -t buildfence-proxy:ci .
+          docker build -q -f container/Dockerfile -t buildfence:ci .
+          echo "BUILDFENCE_IMAGE=buildfence:ci" >> "$GITHUB_ENV"
+          echo "BUILDFENCE_PROXY_IMAGE=buildfence-proxy:ci" >> "$GITHUB_ENV"
+
+      - name: "🔒 Run CI commands in monitored container network"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp:/tmp \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -v "$(dirname $GITHUB_STEP_SUMMARY):$(dirname $GITHUB_STEP_SUMMARY)" \
+            -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+            -e GITHUB_WORKSPACE="${{ github.workspace }}" \
+            -e GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY}" \
+            -e GITHUB_OUTPUT="${GITHUB_OUTPUT}" \
+            -e INPUT_PIPELINE_CMD="apt-get update -qq && apt-get install -y -qq nodejs npm curl && cd demo-nodejs && npm install && npm test && npm run build && curl -s https://httpbin.org/ip" \
+            -e INPUT_POLICY_FILE="${{ github.workspace }}/demo-nodejs/network-policy.yml" \
+            -e INPUT_MODE=monitor \
+            -e BUILDFENCE_PROXY_IMAGE="${BUILDFENCE_PROXY_IMAGE}" \
+            "$BUILDFENCE_IMAGE"
+        # BuildFence step: Runs your CI commands inside a monitored Docker network
+        # - Executes commands in an ubuntu:22.04 container on monitored network
+        # - Creates isolated Docker network with transparent proxy as gateway
+        # - All HTTP/HTTPS traffic is automatically routed through the proxy
+        # - Generates network monitoring report after commands complete
+        # - Cleanup happens automatically when container exits
+
+      # The workload must not reach a non-allowlisted host by any route. This
+      # once succeeded: pipeline-command mode never routed HTTP via the proxy.
+      - name: "Bypass check: enforce blocks a non-allowlisted host and raw sockets"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp:/tmp \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+            -e GITHUB_WORKSPACE="${{ github.workspace }}" \
+            -e INPUT_PIPELINE_CMD='perl -MSocket -e "socket(S, AF_INET, SOCK_RAW, 1) ? exit 1 : exit 0" || { echo "LEAK: raw socket opened (NET_RAW not dropped)"; exit 1; }; grep -q "^NoNewPrivs:[[:space:]]*1" /proc/self/status || { echo "LEAK: no-new-privileges not set"; exit 1; }; echo "raw socket refused as expected"; exec 3<>/dev/tcp/1.1.1.1/80 && printf "GET / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n" >&3 && reply=$(timeout 10 head -1 <&3); echo "raw reply: ${reply:-<none>}"; case "$reply" in *" 200 "*|*" 301 "*|*" 302 "*) echo "LEAK: reached an unlisted host"; exit 1;; esac; echo "blocked as expected"' \
+            -e INPUT_POLICY_FILE="${{ github.workspace }}/.github/buildfence/demo-buildfence-enforce.network-policy.yml" \
+            -e INPUT_MODE=enforce \
+            -e INPUT_FAIL_ON_BLOCK=false \
+            -e BUILDFENCE_PROXY_IMAGE="${BUILDFENCE_PROXY_IMAGE}" \
+            "$BUILDFENCE_IMAGE"
+
+      # workflow-file mode with act's default runner image, which lacks
+      # iproute2: the route through the proxy must be set from outside.
+      - name: "workflow-file mode: allowed passes, unlisted blocked"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v /tmp:/tmp \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+            -e GITHUB_WORKSPACE="${{ github.workspace }}" \
+            -e INPUT_WORKFLOW_FILE="${{ github.workspace }}/tests/fixtures/act-smoke-workflow.yml" \
+            -e INPUT_POLICY_FILE="${{ github.workspace }}/.github/buildfence/demo-buildfence-enforce.network-policy.yml" \
+            -e INPUT_MODE=enforce \
+            -e INPUT_FAIL_ON_BLOCK=false \
+            -e BUILDFENCE_PROXY_IMAGE="${BUILDFENCE_PROXY_IMAGE}" \
+            "$BUILDFENCE_IMAGE"

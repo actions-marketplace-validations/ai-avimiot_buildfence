@@ -1,0 +1,19 @@
+version: "1"
+mode: monitor
+
+rules:
+  - name: "npm registry"
+    allow:
+      domains:
+        - "registry.npmjs.org"
+        - "*.npmjs.org"
+      ports: [443]
+      protocols: [https]
+
+  - name: "GitHub"
+    allow:
+      domains:
+        - "*.github.com"
+        - "*.githubusercontent.com"
+      ports: [443]
+      protocols: [https]

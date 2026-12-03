@@ -1,0 +1,211 @@
+name: Build and push BuildFence container images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      # BuildFence main image (container/Dockerfile)
+      - 'container/**'
+      - 'scripts/**'
+      - 'policy/**'
+      - 'proxy/**'
+      # BuildFence proxy image (proxy/Dockerfile)
+      - 'proxy/Dockerfile'
+      - 'proxy/requirements.txt'
+      - 'proxy/addon.py'
+      - 'proxy/dns_server.py'
+      - 'proxy/proxy-entrypoint.sh'
+      # BuildFence runner image (runner/Dockerfile)
+      - 'runner/**'
+      # Workflow itself
+      - '.github/workflows/build-image.yml'
+  # Backstop for published-image freshness. Dependabot auto-merges land under
+  # GITHUB_TOKEN, and GitHub suppresses workflow triggers from GITHUB_TOKEN
+  # pushes (recursion guard) — so a merge touching proxy/** publishes no new
+  # image and :latest silently drifts behind main. Between 2026-07-29 and
+  # 2026-08-07 four such merges landed and no image was built.
+  #
+  # Breakage is caught earlier, at PR time, by the proxy-image job in test.yml;
+  # this only keeps the published images current.
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  REPO: ${{ github.repository }}
+
+jobs:
+  build-images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # keyless cosign signing via OIDC
+      attestations: write   # GitHub-native build provenance
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Install Syft (SBOM generator)
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ----------------------------------------------------------------
+      # nfw (orchestrator) image
+      # ----------------------------------------------------------------
+      - name: Docker meta for BuildFence main image
+        id: meta-buildfence
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push BuildFence main image
+        id: build-buildfence
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./container/Dockerfile
+          push: true
+          tags: ${{ steps.meta-buildfence.outputs.tags }}
+          labels: ${{ steps.meta-buildfence.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=buildfence
+          cache-to: type=gha,scope=buildfence,mode=max
+
+      - name: Attest build provenance — buildfence
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence
+          subject-digest: ${{ steps.build-buildfence.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate SBOM — buildfence
+        run: syft "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence@${{ steps.build-buildfence.outputs.digest }}" -o spdx-json=sbom-buildfence.spdx.json
+
+      - name: Attest SBOM — buildfence
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence
+          subject-digest: ${{ steps.build-buildfence.outputs.digest }}
+          sbom-path: sbom-buildfence.spdx.json
+          push-to-registry: true
+
+      - name: Cosign sign — buildfence
+        run: cosign sign --yes "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence@${{ steps.build-buildfence.outputs.digest }}"
+
+      # ----------------------------------------------------------------
+      # nfw-proxy image
+      # ----------------------------------------------------------------
+      - name: Docker meta for BuildFence proxy image
+        id: meta-buildfence-proxy
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-proxy
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push BuildFence proxy image
+        id: build-buildfence-proxy
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./proxy/Dockerfile
+          push: true
+          tags: ${{ steps.meta-buildfence-proxy.outputs.tags }}
+          labels: ${{ steps.meta-buildfence-proxy.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=buildfence-proxy
+          cache-to: type=gha,scope=buildfence-proxy,mode=max
+
+      - name: Attest build provenance — buildfence-proxy
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-proxy
+          subject-digest: ${{ steps.build-buildfence-proxy.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate SBOM — buildfence-proxy
+        run: syft "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-proxy@${{ steps.build-buildfence-proxy.outputs.digest }}" -o spdx-json=sbom-buildfence-proxy.spdx.json
+
+      - name: Attest SBOM — buildfence-proxy
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-proxy
+          subject-digest: ${{ steps.build-buildfence-proxy.outputs.digest }}
+          sbom-path: sbom-buildfence-proxy.spdx.json
+          push-to-registry: true
+
+      - name: Cosign sign — buildfence-proxy
+        run: cosign sign --yes "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-proxy@${{ steps.build-buildfence-proxy.outputs.digest }}"
+
+      # ----------------------------------------------------------------
+      # buildfence-runner image
+      # ----------------------------------------------------------------
+      - name: Docker meta for BuildFence runner image
+        id: meta-buildfence-runner
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-runner
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push BuildFence runner image
+        id: build-buildfence-runner
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./runner
+          push: true
+          tags: ${{ steps.meta-buildfence-runner.outputs.tags }}
+          labels: ${{ steps.meta-buildfence-runner.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=buildfence-runner
+          cache-to: type=gha,scope=buildfence-runner,mode=max
+
+      - name: Attest build provenance — buildfence-runner
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-runner
+          subject-digest: ${{ steps.build-buildfence-runner.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate SBOM — buildfence-runner
+        run: syft "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-runner@${{ steps.build-buildfence-runner.outputs.digest }}" -o spdx-json=sbom-buildfence-runner.spdx.json
+
+      - name: Attest SBOM — buildfence-runner
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-runner
+          subject-digest: ${{ steps.build-buildfence-runner.outputs.digest }}
+          sbom-path: sbom-buildfence-runner.spdx.json
+          push-to-registry: true
+
+      - name: Cosign sign — buildfence-runner
+        run: cosign sign --yes "${{ env.REGISTRY }}/${{ github.repository_owner }}/buildfence-runner@${{ steps.build-buildfence-runner.outputs.digest }}"

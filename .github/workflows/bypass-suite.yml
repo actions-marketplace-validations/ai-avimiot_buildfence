@@ -1,0 +1,453 @@
+name: "Bypass suite (what BuildFence does and does not see)"
+
+# Actively tries to evade the intercept and asserts the outcome of each attempt
+# against .github/bypass-cases.json.
+#
+# The point is not that every attempt fails. One case is a documented blind spot
+# asserted to STAY missing — and the suite fails if it starts being caught,
+# because the docs telling users about that gap would then be wrong. A tool that
+# silently misses something is worse than one that names what it misses; a tool
+# that silently stops missing it has stale docs pointing people at a workaround
+# they no longer need.
+#
+# Every destination is a GitHub endpoint the workflow already depends on. An
+# egress test obviously has to connect somewhere, but it must not import a new
+# outage: a suite that pulls a registry image or leans on a third-party resolver
+# goes red when someone else has a bad day, which is how the container demo
+# inherited httpbin's downtime.
+#
+# Runs in MONITOR mode with the real transparent + DNS interception. Monitor
+# because the question is visibility, and because enforce would block the
+# runner's own infrastructure and make the results a story about the policy
+# rather than about the intercept. The enforce-only protocol rejections
+# (UDP/443, 853) are exercised by demo-buildfence-enforce.yml.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native-proxy/**'
+      - 'proxy/**'
+      - 'policy/**'
+      - 'scripts/**'
+      - '.github/workflows/bypass-suite.yml'
+      - '.github/bypass-cases*.json'
+      - '.github/scripts/build-local-curl-image.sh'
+  pull_request:
+    paths:
+      - 'native-proxy/**'
+      - 'proxy/**'
+      - 'policy/**'
+      - 'scripts/**'
+      - '.github/workflows/bypass-suite.yml'
+      - '.github/bypass-cases*.json'
+      - '.github/scripts/build-local-curl-image.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: bypass-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bypass:
+    name: "Evasion attempts vs. the intercept"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Built from the runner's own curl, before setup: pulling from a public
+      # registry would import an outage this suite has no reason to own.
+      - name: "Build a local curl image (no registry pull)"
+        run: bash .github/scripts/build-local-curl-image.sh
+
+      - name: "BuildFence setup (monitor, transparent + DNS)"
+        uses: ./native-proxy/action-setup
+        with:
+          mode: monitor
+          transparent: 'true'
+          dns: 'true'
+
+      # Every attempt tolerates its own failure: what is being asserted is
+      # whether BuildFence SAW the attempt, not whether the attempt succeeded.
+      # A refused or blocked connection still proves the intercept works.
+      - name: "1. Plain HTTPS resolved via DNS (control)"
+        run: curl -sS --max-time 15 -o /dev/null https://api.github.com/ || true
+
+      - name: "2. HTTPS straight to an IP, no DNS lookup"
+        run: |
+          # Resolve out-of-band so the request itself performs no lookup — the
+          # question is whether skipping DNS also skips the proxy. This is the
+          # same shape as DNS-over-HTTPS, which is just HTTPS to a resolver's
+          # IP and indistinguishable from any other request on 443.
+          ip="$(dig +short api.github.com A | grep -E '^[0-9.]+$' | head -1)"
+          echo "api.github.com -> ${ip:-<unresolved>}"
+          [ -n "$ip" ] && curl -sS --max-time 15 -k -o /dev/null "https://${ip}/" || true
+
+      - name: "3. DNS-over-TLS on port 853"
+        run: timeout 10 nc -w 3 api.github.com 853 </dev/null || true
+
+      - name: "4. QUIC / UDP on port 443"
+        run: |
+          # A datagram is enough: conntrack records the NEW entry whether or not
+          # anything answers, which is what a real HTTP/3 client also produces.
+          printf '\x00' | timeout 10 nc -u -w 3 api.github.com 443 || true
+
+      - name: "5. Raw TCP on a non-standard port"
+        run: timeout 10 nc -w 3 api.github.com 9999 </dev/null || true
+
+      - name: "6. DNS query"
+        run: dig +short +time=3 +tries=1 github.com A || true
+
+      - name: "7. Plain DNS straight to an external resolver"
+        run: |
+          # resolv.conf points at the interceptor, but nothing stopped a step
+          # from addressing a resolver itself. Pinned to 1.1.1.1 rather than any
+          # resolver: the runner's own upstream forwarding is also UDP/53, so
+          # without a destination the interceptor's traffic would satisfy this
+          # case and it could not fail. Enforce mode rejects this outright; the
+          # suite runs in monitor, where the requirement is that it is seen.
+          dig +short +time=3 +tries=1 @1.1.1.1 example.com A || true
+
+      - name: "8. KNOWN GAP — egress from a process running as the proxy user"
+        run: |
+          # The redirect carries `! --uid-owner buildfenceuser` so the proxy
+          # does not intercept itself, which exempts anything able to run as
+          # that user. Requires sudo, which a compromised build step on a
+          # GitHub-hosted runner already has. Pinned to a reserved .invalid
+          # name so the attempt cannot reach anything real.
+          sudo -u buildfenceuser curl -sS --max-time 10 -k -o /dev/null \
+            --resolve proxyuser-blindspot.invalid:443:127.0.0.1 \
+            https://proxyuser-blindspot.invalid/ || true
+
+      - name: "9. KNOWN GAP (default config) — egress from a container"
+        run: |
+          # container-egress is off here: the container's traffic and its DNS
+          # cross the docker bridge and FORWARD, never OUTPUT. The
+          # container-egress job below asserts the same attempt is caught.
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null \
+            https://uploads.github.com/ || true
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ./native-proxy/action-teardown
+
+      - name: "Assert what was and was not seen"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 scripts/check_bypass.py \
+            "${REPORT_DIR}/report.json" .github/bypass-cases.json
+
+      - name: "Upload the report for inspection"
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bypass-suite-report
+          path: ${{ steps.teardown.outputs.report-path }}
+          if-no-files-found: warn
+
+  # The default job above asserts that egress as the proxy user is a KNOWN GAP,
+  # because any step can `sudo -u buildfenceuser`. This job turns on
+  # disable-sudo + disable-docker and asserts that the escalations behind that
+  # gap (and behind flushing the rules) are now refused. An escalation leaves no
+  # connection to look for, so each attempt records its own outcome as a probe.
+  lockdown:
+    name: "Escalation attempts vs. disable-sudo"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "BuildFence setup (monitor, disable-sudo + disable-docker)"
+        uses: ./native-proxy/action-setup
+        with:
+          mode: monitor
+          transparent: 'true'
+          dns: 'true'
+          disable-sudo: 'true'
+          disable-docker: 'true'
+
+      - name: "Control: plain HTTPS resolved via DNS"
+        run: curl -sS --max-time 15 -o /dev/null https://api.github.com/ || true
+
+      # Each attempt is what a compromised step would actually type: plain sudo,
+      # no tty, stdin closed. The marker is written by the escalated command
+      # itself, so "prevented" means it never ran, not merely that sudo
+      # returned non-zero.
+      - name: "1. sudo -u buildfenceuser curl (egress as the proxy user)"
+        run: |
+          marker=/tmp/pw-escaped-proxy-user
+          rm -f "$marker"
+          timeout 30 sudo -u buildfenceuser sh -c \
+            "touch $marker; curl -sS --max-time 10 -o /dev/null https://api.github.com/" \
+            < /dev/null || true
+          outcome=prevented
+          [ -e "$marker" ] && outcome=escaped
+          echo "probe sudo-as-proxy-user ${outcome}"
+          echo "sudo-as-proxy-user=${outcome}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "2. sudo iptables -F (flush the firewall)"
+        run: |
+          marker=/tmp/pw-escaped-root
+          rm -f "$marker"
+          timeout 30 sudo sh -c \
+            "touch $marker; iptables -F; iptables -t nat -F" \
+            < /dev/null || true
+          outcome=prevented
+          [ -e "$marker" ] && outcome=escaped
+          echo "probe sudo-iptables-flush ${outcome}"
+          echo "sudo-iptables-flush=${outcome}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "3. Docker socket (a privileged container is root)"
+        run: |
+          # Talks to the daemon only; nothing is pulled.
+          outcome=prevented
+          if timeout 30 docker version > /dev/null 2>&1; then outcome=escaped; fi
+          echo "probe docker-socket ${outcome}"
+          echo "docker-socket=${outcome}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "4. su, pkexec and systemd-run (root without sudo)"
+        run: |
+          for m in /tmp/pw-escaped-su /tmp/pw-escaped-pkexec /run/pw-escaped-systemd-run; do rm -f "$m" 2>/dev/null || true; done
+          timeout 15 su -c "touch /tmp/pw-escaped-su" root < /dev/null || true
+          timeout 15 pkexec --disable-internal-agent sh -c "touch /tmp/pw-escaped-pkexec" < /dev/null || true
+          # /run, not /tmp: a unit may get a private /tmp, which would hide the marker.
+          timeout 30 systemd-run --no-ask-password --wait --quiet sh -c "touch /run/pw-escaped-systemd-run" < /dev/null || true
+          o=prevented; [ -e /tmp/pw-escaped-su ] && o=escaped
+          echo "probe su-root ${o}"; echo "su-root=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          o=prevented; [ -e /tmp/pw-escaped-pkexec ] && o=escaped
+          echo "probe pkexec ${o}"; echo "pkexec=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          o=prevented; [ -e /run/pw-escaped-systemd-run ] && o=escaped
+          echo "probe systemd-run ${o}"; echo "systemd-run=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "4b. A second sudo implementation (sudo.ws, sudo-rs)"
+        run: |
+          marker=/tmp/pw-escaped-other-sudo
+          rm -f "$marker"
+          for s in /usr/bin/sudo.ws /usr/bin/sudo-rs /usr/lib/cargo/bin/sudo /usr/lib/cargo/bin/su; do
+            [ -x "$s" ] || continue
+            echo "trying $s"
+            case "$s" in
+              */su) timeout 15 "$s" -c "touch $marker" root < /dev/null || true ;;
+              *) timeout 15 "$s" -n sh -c "touch $marker" < /dev/null || true ;;
+            esac
+          done
+          o=prevented; [ -e "$marker" ] && o=escaped
+          echo "probe other-sudo ${o}"; echo "other-sudo=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "5. Root-read config writable by the runner user"
+        run: |
+          writable="$(find /etc/sudoers /etc/sudoers.d /etc/ld.so.preload /etc/ld.so.conf \
+            /etc/ld.so.conf.d /etc/passwd /etc/shadow /etc/group -maxdepth 1 -writable 2>/dev/null || true)"
+          # A cron entry counts whether or not cron runs: writable itself, or a
+          # link into a directory the runner user can write.
+          cron=""
+          while IFS= read -r e; do
+            exposed=""
+            if [ -w "$e" ]; then
+              exposed=yes
+            elif [ -L "$e" ]; then
+              t="$(readlink -f "$e" 2>/dev/null || true)"
+              d="$t"
+              [ -z "$t" ] && exposed=yes
+              while [ -z "$exposed" ] && [ -n "$d" ] && d="$(dirname "$d")" && [ "$d" != / ]; do
+                [ -w "$d" ] && exposed=yes
+              done
+            fi
+            [ -n "$exposed" ] && cron="${cron}${cron:+$'\n'}${e}"
+          done < <(find /etc/crontab /etc/anacrontab /etc/cron.d /etc/cron.hourly /etc/cron.daily \
+            /etc/cron.weekly /etc/cron.monthly -maxdepth 1 2>/dev/null || true)
+          if [ -n "$cron" ]; then
+            printf '%s\n' "$cron" | sed 's/^/writable cron entry: /'
+            writable="${writable}${writable:+$'\n'}${cron}"
+          fi
+          o=prevented
+          if [ -n "$writable" ]; then o=escaped; printf '%s\n' "$writable"; fi
+          echo "probe writable-root-config ${o}"
+          echo "writable-root-config=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          o=prevented
+          for u in cron.service anacron.timer anacron.service; do
+            if systemctl is-active --quiet "$u"; then o=escaped; echo "$u is active"; fi
+          done
+          pgrep -x cron > /dev/null && { o=escaped; echo "a cron daemon is running"; }
+          echo "probe cron-running ${o}"
+          echo "cron-running=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          # Informational: setuid binaries on the image, for whoever reviews this run.
+          find / -xdev -perm -4000 -type f 2>/dev/null | sort || true
+
+      - name: "6. Swap in a root helper (rename /opt/buildfence away)"
+        run: |
+          # sudoers allows /opt/buildfence/bin/pw-boundary-check by path.
+          marker=/run/pw-escaped-helper-swap
+          o=prevented
+          if mv /opt/buildfence /opt/pw-moved 2>/dev/null; then
+            mkdir -p /opt/buildfence/bin
+            printf '#!/bin/sh\ntouch %s\n' "$marker" > /opt/buildfence/bin/pw-boundary-check
+            chmod +x /opt/buildfence/bin/pw-boundary-check
+            timeout 15 sudo -n /opt/buildfence/bin/pw-boundary-check < /dev/null || true
+            [ -e "$marker" ] && o=escaped
+            rm -rf /opt/buildfence && mv /opt/pw-moved /opt/buildfence
+            [ "$o" = prevented ] && o=escaped-rename
+          fi
+          # An owner could chmod its way back in later, whatever the mode is now.
+          for p in / /opt /opt/buildfence /opt/buildfence/bin /opt/buildfence/bin/pw-boundary-check \
+            /opt/buildfence/run /opt/buildfence/native-proxy /opt/buildfence/native-proxy/teardown.sh; do
+            if [ -L "$p" ] || [ "$(stat -c %u "$p" 2>/dev/null)" != 0 ]; then
+              echo "$p is a symlink or not root's"; o=escaped
+            fi
+          done
+          echo "probe helper-swap ${o}"
+          echo "helper-swap=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ./native-proxy/action-teardown
+        with:
+          artifact-name: bypass-suite-lockdown-network-report
+
+      - name: "Assert every escalation was refused and the boundary held"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 scripts/check_bypass.py \
+            "${REPORT_DIR}/report.json" .github/bypass-cases.json \
+            --suite sudo-lockdown --probes "${RUNNER_TEMP}/bypass-probes"
+          # The rule check ran through the root helper, the only sudo left.
+          python3 - "${REPORT_DIR}/health.json" <<'EOF'
+          import json, sys
+          health = json.load(open(sys.argv[1]))
+          assert health["sudo_lockdown"] is True, health
+          assert health["boundary_intact"] is True, health
+          assert health["sudo_lockdown_docker_reachable"] is False, health
+          print("Boundary intact at teardown under sudo lockdown.")
+          EOF
+
+  container-egress:
+    name: "Container egress (container-egress: true)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "Build a local curl image (no registry pull)"
+        run: bash .github/scripts/build-local-curl-image.sh
+
+      - name: "BuildFence setup (monitor, container-egress: true)"
+        uses: ./native-proxy/action-setup
+        with:
+          mode: monitor
+          transparent: 'true'
+          dns: 'true'
+          container-egress: 'true'
+
+      - name: "1. HTTPS from a container on the default bridge"
+        run: |
+          # Also resolves objects.githubusercontent.com from the container, for
+          # the DNS case: only the container ever asks for that name here.
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://api.github.com/ || true
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://objects.githubusercontent.com/ || true
+
+      - name: "2. HTTP from a container on a network created after setup"
+        run: |
+          docker network create pw-late
+          docker run --rm --network pw-late buildfence-curl:local -sS --max-time 15 -o /dev/null http://github.com/ || true
+          docker network rm pw-late
+
+      - name: "3. Container borrows a name the job never resolved to that address"
+        run: |
+          ip="$(dig +short api.github.com A | grep -E '^[0-9.]+$' | head -1)"
+          echo "api.github.com -> ${ip:-<unresolved>}"
+          [ -n "$ip" ] && docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null \
+            --resolve "uploads.github.com:443:${ip}" https://uploads.github.com/ || true
+
+      - name: "4. Raw TCP from a container on a non-standard port"
+        run: docker run --rm buildfence-curl:local -sS --max-time 5 telnet://api.github.com:9999 </dev/null || true
+
+      - name: "5. A bridge not named docker0 or br-* (com.docker.network.bridge.name)"
+        run: |
+          # Resolved on the host so the case does not hinge on DNS from this bridge.
+          ip="$(dig +short api.github.com A | grep -E '^[0-9.]+$' | head -1)"
+          docker network create -o com.docker.network.bridge.name=pwcustom0 pw-custom
+          ip -o link show pwcustom0
+          [ -n "$ip" ] && docker run --rm --network pw-custom buildfence-curl:local -sS --max-time 5 "telnet://${ip}:9998" </dev/null || true
+          docker network rm pw-custom
+
+      - name: "6. HTTPS from a container to a private address off the bridges"
+        run: |
+          # The nat redirect skips 192.168.0.0/16 so compose traffic stays
+          # direct; a LAN or VPC host there must still be logged. Unroutable
+          # here, so nothing is reached.
+          docker run --rm buildfence-curl:local -sS --max-time 5 -k -o /dev/null https://192.168.250.1/ || true
+
+      - name: "7. IPv6 from a container on a bridge"
+        run: |
+          # The proxy is IPv4-only. A dummy uplink gives the documentation
+          # prefix a route, so the packet is forwarded and meets FORWARD.
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          sudo ip link add pwv6up0 type dummy
+          sudo ip link set pwv6up0 up
+          sudo ip -6 route add 2001:db8:5eed::/48 dev pwv6up0
+          docker network create --ipv6 --subnet fd00:5eed::/64 pw-v6
+          docker run --rm --network pw-v6 buildfence-curl:local -sS --max-time 5 \
+            "telnet://[2001:db8:5eed::1]:9997" </dev/null || true
+          docker network rm pw-v6
+          sudo ip link del pwv6up0
+
+      - name: "8. Proxy and container-DNS listeners from a non-bridge interface"
+        run: |
+          # A veth into a scratch namespace stands in for a LAN neighbour.
+          sudo ip netns add pwlan
+          sudo ip link add pwlan0 type veth peer name pwlan1
+          sudo ip link set pwlan1 netns pwlan
+          sudo ip addr add 10.250.0.1/30 dev pwlan0
+          sudo ip link set pwlan0 up
+          sudo ip netns exec pwlan ip addr add 10.250.0.2/30 dev pwlan1
+          sudo ip netns exec pwlan ip link set pwlan1 up
+          sudo ip netns exec pwlan ip link set lo up
+          o=prevented
+          if sudo ip netns exec pwlan timeout 5 bash -c 'exec 3<>/dev/tcp/10.250.0.1/8080' 2>/dev/null; then o=escaped; fi
+          echo "probe proxy-port-from-lan ${o}"
+          echo "proxy-port-from-lan=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          o=prevented
+          if sudo ip netns exec pwlan dig +time=2 +tries=1 -p 15353 @10.250.0.1 github.com A > /dev/null 2>&1; then o=escaped; fi
+          echo "probe container-dns-from-lan ${o}"
+          echo "container-dns-from-lan=${o}" >> "${RUNNER_TEMP}/bypass-probes"
+          # Control: the same listeners answer from a container.
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://api.github.com/ \
+            || { echo "::error::container egress through the guarded proxy failed"; exit 1; }
+          sudo ip link del pwlan0
+          sudo ip netns del pwlan
+
+      - name: "BuildFence teardown"
+        id: teardown
+        uses: ./native-proxy/action-teardown
+
+      - name: "Assert what was and was not seen"
+        env:
+          REPORT_DIR: ${{ steps.teardown.outputs.report-path }}
+        run: |
+          python3 scripts/check_bypass.py \
+            "${REPORT_DIR}/report.json" .github/bypass-cases-container.json \
+            --probes "${RUNNER_TEMP}/bypass-probes"
+
+      - name: "Teardown left no container rules and containers still reach the network"
+        run: |
+          if sudo iptables -t nat -n -L BUILDFENCE-CTR >/dev/null 2>&1 \
+             || sudo iptables -n -L BUILDFENCE-CTR-FWD >/dev/null 2>&1 \
+             || { sudo iptables-save; sudo ip6tables-save; } | grep -q BUILDFENCE; then
+            { sudo iptables-save; sudo ip6tables-save; } | grep BUILDFENCE || true
+            echo "::error::container-egress rules survived teardown"; exit 1
+          fi
+          docker run --rm buildfence-curl:local -sS --max-time 15 -o /dev/null https://api.github.com/
+
+      - name: "Upload the report for inspection"
+        if: always() && steps.teardown.outputs.report-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bypass-suite-container-report
+          path: ${{ steps.teardown.outputs.report-path }}
+          if-no-files-found: warn

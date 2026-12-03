@@ -1,0 +1,45 @@
+name: "Persistent runner (self-hosted simulation)"
+
+# A self-hosted runner is not thrown away after the job. This treats a
+# GitHub-hosted VM as one: many BuildFence jobs back to back, crashes with no
+# teardown, two runners on one host, root without sudo, and refused setups.
+# After each, the host must match its pre-job snapshot exactly. Destinations are
+# GitHub only (plus PyPI for the proxy install every native job already does).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native-proxy/**'
+      - 'proxy/**'
+      - 'policy/**'
+      - 'scripts/**'
+      - '.github/scripts/persistent-runner-check.sh'
+      - '.github/workflows/persistent-runner.yml'
+  pull_request:
+    paths:
+      - 'native-proxy/**'
+      - 'proxy/**'
+      - 'policy/**'
+      - 'scripts/**'
+      - '.github/scripts/persistent-runner-check.sh'
+      - '.github/workflows/persistent-runner.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: persistent-runner-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  persistent-runner:
+    name: "Setup/teardown cycles leave the host at baseline"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: "Run the persistent-runner checks"
+        run: bash .github/scripts/persistent-runner-check.sh "${GITHUB_WORKSPACE}"

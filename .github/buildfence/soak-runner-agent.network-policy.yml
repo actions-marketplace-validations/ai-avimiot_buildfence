@@ -1,0 +1,39 @@
+# Policy for the runner-agent soak (soak-runner-agent.yml): only GitHub, plus
+# the hosted runner's own agent relayed undecrypted because it pins TLS.
+version: "2"
+mode: enforce
+
+rules:
+  - name: "GitHub (the teardown action fetches upload-artifact mid-job)"
+    allow:
+      domains: ["api.github.com", "github.com", "codeload.github.com", "*.githubusercontent.com"]
+      ports: [443]
+      protocols: [https]
+  - name: "GitHub-hosted runner agent"
+    appears: sometimes
+    tls: passthrough
+    allow:
+      domains: ["hosted-compute-request-orchestrator-*.githubapp.com", "hosted-compute-watchdog-*.githubapp.com"]
+      ports: [443]
+      protocols: [https]
+  - name: "Azure guest agent health (the runner's own, not a step)"
+    appears: sometimes
+    allow:
+      domains: ["169.254.169.254"]
+      ports: [80]
+      protocols: [http]
+      paths: ["/metadata/instance", "/metadata/instance[?]*"]
+      methods: [GET]
+      allowed_ips: ["169.254.169.254/32"]
+  - name: "Actions results store (the runner uploads step logs here)"
+    appears: sometimes
+    allow:
+      domains: ["productionresultssa*.blob.core.windows.net"]
+      ports: [443]
+      protocols: [https]
+  - name: "snapd refresh on the runner image"
+    appears: sometimes
+    allow:
+      domains: ["api.snapcraft.io"]
+      ports: [443]
+      protocols: [https]

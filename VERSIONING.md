@@ -1,0 +1,56 @@
+# Versioning
+
+BuildFence follows [Semantic Versioning](https://semver.org/).
+We also publish floating tags for convenience.
+
+## Tags
+
+| Tag | Mutable | Points to |
+| --- | --- | --- |
+| `vX.Y.Z` (for example `v3.1.3`) | No | One exact release |
+| `vX` (for example `v3`) | Yes | The latest `X.Y.Z` in that major |
+| `latest` | Yes | The newest release across all majors |
+
+- Pin production and security-sensitive pipelines to `vX.Y.Z` or a commit SHA.
+- Use `vX` to get fixes and features without breaking changes.
+- `latest` suits demos and quick starts. It isn't recommended for production.
+
+The container images (`ghcr.io/ai-avimiot/buildfence`, `…/buildfence-proxy`) use the same scheme.
+Their tags are `X.Y.Z`, `X.Y` and `latest`, where `latest` is the newest released image.
+
+## Pinning to a SHA
+
+Annotated tags resolve to a *tag object* SHA, which Actions can't use in `uses:`.
+Always pin to the **commit** SHA.
+Get it with `git rev-list -n 1 vX.Y.Z`, not `git rev-parse vX.Y.Z`.
+The release page also shows the commit SHA next to the tag.
+
+## What bumps the number
+
+- **Patch** (`x.y.Z`): bug fixes and doc changes, with no change in behaviour.
+- **Minor** (`x.Y.z`): new features that keep compatibility, such as a new optional input or a new policy field with a safe default.
+- **Major** (`X.y.z`): **breaking** changes, for example:
+  - a policy-schema change that makes existing `network-policy.yml` files invalid
+  - renaming or removing an action input or output
+  - changing a default in a way that can break existing pipelines, such as the default mode
+  - tighter enforcement that refuses traffic an existing policy allowed
+
+When a breaking change ships, we cut a new major, such as `v3`, and publish a new floating `v3` tag.
+`latest` then moves to it.
+`v2` keeps tracking the latest `2.x`, so pinned users aren't broken.
+
+## Majors
+
+| Major | `vX` points to | Upgrade guide |
+| --- | --- | --- |
+| 4 | Latest 4.x (current) | [Migrating to v4.0](docs/migrating-to-v4.md) |
+
+v4 is the first release as Avimiot BuildFence.
+Versions 1 to 3 were released as PipeWarden and are no longer published.
+Read [Migrating to v4.0](docs/migrating-to-v4.md) if you come from PipeWarden.
+
+## Recommendation
+
+- **Production and security-sensitive pipelines:** pin to an exact `vX.Y.Z` or a commit SHA. BuildFence is a supply-chain tool, so treat a mutable tag as a dependency that can change.
+- **Convenience within a major:** use `@v4` for fixes and features without breaking changes.
+- **`@latest`** follows every release, including future majors. It can pull in breaking changes, so avoid it in production.

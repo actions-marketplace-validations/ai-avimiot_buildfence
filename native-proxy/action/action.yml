@@ -1,0 +1,112 @@
+name: "Avimiot BuildFence - Native Proxy"
+description: "Set up native proxy firewall with automatic teardown via post-action. Teardown runs automatically at job end (even on failure) - no manual teardown step needed."
+
+inputs:
+  policy-file:
+    description: "Path to a network policy YAML. Leave empty to auto-resolve: merge .github/buildfence/common.network-policy.yml + .github/buildfence/<workflow>.network-policy.yml, falling back to repo-root network-policy.yml, then discovery."
+    required: false
+    default: ""
+  mode:
+    description: "monitor (log only) or enforce (block unauthorized traffic)"
+    required: false
+    default: "enforce"
+  fail-on-block:
+    description: "Enforce mode: fail the job (non-zero exit) when any connection was blocked. Default 'true' stops the pipeline on a policy violation; set 'false' to block the traffic at the network level but let the job continue. Ignored in monitor mode (which never blocks)."
+    required: false
+    default: "true"
+  proxy-port:
+    description: "Port for mitmproxy to listen on"
+    required: false
+    default: "8080"
+  dns:
+    description: "Enable DNS interception (stops systemd-resolved, runs BuildFence DNS server on 127.0.0.53:53)"
+    required: false
+    default: "true"
+  transparent:
+    description: "Enable iptables transparent proxy (true) or use env-var-only mode (false)"
+    required: false
+    default: "true"
+  tls-intercept:
+    description: "Terminate TLS to inspect request bodies, paths and query strings (true), or run without any MITM (false). Set false when the workflow uses certificate pinning or mutual TLS: no CA is generated or trusted and no proxy runs, so those clients work unchanged. BuildFence then enforces at the DNS layer and logs connections via conntrack."
+    required: false
+    default: "true"
+  cache:
+    description: "Cache the proxy engine's pip wheels across runs (saves ~10-20s of setup). Set to 'false' to disable."
+    required: false
+    default: "true"
+  upload-artifact:
+    description: "Upload the generated report (/tmp/report/) as a build artifact at teardown. Set to 'false' to skip."
+    required: false
+    default: "true"
+  artifact-name:
+    description: "Name of the uploaded report artifact. Defaults to network-report-<job id> so two instrumented jobs in one workflow don't collide on upload."
+    required: false
+    default: ""
+  canary:
+    description: "Startup canary: after setup, make one HTTPS request and require it to appear in the connection log. 'true' fails setup (with full rollback of DNS/iptables changes) when the intercept records nothing, 'warn' only annotates, 'false' skips."
+    required: false
+    default: "true"
+  container-egress:
+    description: "Intercept egress from containers that build steps start on Docker bridge networks (docker0 and user-defined br-* networks, including ones created later). 'false' leaves it uninspected (default). 'true' redirects container HTTP/HTTPS and DNS to BuildFence and enforces the policy on the TLS SNI and destination, relaying container TLS undecrypted so containers need no CA. 'intercept' also terminates container TLS; containers must then trust the per-job CA (mount $SSL_CERT_FILE). Needs transparent: true and tls-intercept: true."
+    required: false
+    default: "false"
+  attribution:
+    description: "Record which client made each connection: 'client' reads the User-Agent from the decrypted request (free, no privileges, needs tls-intercept), 'process' additionally runs a small root helper that names the actual process behind each socket via the kernel socket table and audit connect() records, 'off' records nothing."
+    required: false
+    default: "client"
+  attribution-cmdline:
+    description: "attribution: process only. Also record each process's command line, scrubbed against the job's watched secrets and the built-in credential patterns. Off by default: a redactor cannot recognise a bespoke internal credential format, and command lines routinely carry tokens."
+    required: false
+    default: "false"
+  step-attribution:
+    description: "Tag each connection in the report with the workflow step that made it, from local data only: the step context (GITHUB_ACTION) of the attributed process when attribution is 'process', otherwise the step running at that second according to the runner's own _diag/Worker log. Report-only: nothing is enforced on it. 'false' leaves the report without step fields."
+    required: false
+    default: "true"
+  fail-fast:
+    description: "Enforce mode only: cancel the whole workflow run on the first blocked connection (instead of failing at teardown). Requires github-token with actions:write."
+    required: false
+    default: "false"
+  github-token:
+    description: "Token used to cancel the run when fail-fast triggers (pass the job's github.token; needs permissions: actions: write), and to fetch the previous run's baseline with baseline-from: previous-run (needs actions: read). Unused otherwise."
+    required: false
+    default: ""
+  ip-enrichment:
+    description: "Look up the ASN owner, country and reverse DNS of each destination IP for the report. Off by default: the lookups go to Team Cymru's public DNS service and the resolver's reverse zones, which discloses every destination the build reached to a third party."
+    required: false
+    default: "false"
+  baseline-file:
+    description: "Opt-in baseline diff: path to a committed network-policy file listing the destinations this job is known to use (typically a policy BuildFence generated). Destinations (host, port, protocol) the run reaches that no baseline rule covers are reported as new in the job summary, report.json and SARIF (NFW-003), and an updated baseline.network-policy.yml is added to the report artifact to accept them. Works in monitor and enforce mode."
+    required: false
+    default: ""
+  baseline-from:
+    description: "Set to 'previous-run' to use the baseline from the report artifact of the most recent successful non-PR run of this workflow on the same (or, for PRs, the base) branch, fetched via the GitHub API before interception starts. Needs github-token with actions: read. Without an earlier run, this run seeds the baseline. Do not combine with baseline-file."
+    required: false
+    default: ""
+  fail-on-new-destination:
+    description: "Fail the job when the run reaches a destination that is not in the baseline, or when the baseline diff cannot be computed. Needs baseline-file or baseline-from."
+    required: false
+    default: "false"
+  disable-sudo:
+    description: "Remove the runner user's sudo after setup (GitHub-hosted runners only). Later steps can then no longer flush the firewall, stop the interceptors or run as the proxy user. Teardown cannot undo it, so the firewall stays on until the VM is discarded, and steps after setup that need sudo will fail. See also disable-docker."
+    required: false
+    default: "false"
+  disable-docker:
+    description: "Make the Docker socket root-only after setup, since Docker access is root-equivalent. Use with disable-sudo when the job does not need Docker after setup (no docker build/run, container actions or service containers)."
+    required: false
+    default: "false"
+
+outputs:
+  report-path:
+    description: "Path to the generated report directory"
+  blocked-count:
+    description: "Number of blocked connections"
+  new-destination-count:
+    description: "Number of destinations not in the baseline (0 when no baseline is configured)"
+  status:
+    description: "pass or fail (fail when mode is enforce and blocked connections > 0)"
+
+runs:
+  using: "node24"
+  main: "dist/setup/index.js"
+  post: "dist/teardown/index.js"
+  post-if: "always()"

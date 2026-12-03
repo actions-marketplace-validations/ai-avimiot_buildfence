@@ -1,0 +1,10 @@
+# Baseline for the demo-buildfence-native "native-baseline" job: it knows
+# api.github.com only, so the job's request to github.com must be reported as new.
+version: "1"
+mode: monitor
+rules:
+  - name: "GitHub API"
+    allow:
+      domains: ["api.github.com"]
+      ports: [443]
+      protocols: [https]
